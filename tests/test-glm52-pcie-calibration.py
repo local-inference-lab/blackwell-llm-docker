@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import builtins
 import importlib.util
 import json
 from pathlib import Path
 import signal
+import socket
 import subprocess
 from types import SimpleNamespace
 
@@ -128,6 +130,10 @@ def test_run_probe_reports_timeout_with_captured_output(
         calibration.os, "killpg", lambda pid, sig: signals.append((pid, sig))
     )
 
+    # This test exercises probe lifecycle, not hostname resolution; an
+    # unresolved container hostname must not short-circuit it.
+    monkeypatch.setattr(calibration, "_ensure_local_hostname_resolves", lambda: None)
+
     with pytest.raises(calibration.CalibrationFailure) as failure:
         calibration._run_probe(_probe_args(tmp_path), tmp_path / "result.json")
     assert failure.value.reason == "probe timed out after 5s"
@@ -152,6 +158,9 @@ def test_run_probe_reports_invalid_result_with_probe_output(
         "Popen",
         lambda *args, **kwargs: CompletedProcess(),
     )
+    # This test exercises probe result handling, not hostname resolution; an
+    # unresolved container hostname must not short-circuit it.
+    monkeypatch.setattr(calibration, "_ensure_local_hostname_resolves", lambda: None)
     output = tmp_path / "result.json"
     output.write_text("not JSON", encoding="utf-8")
 
@@ -159,6 +168,105 @@ def test_run_probe_reports_invalid_result_with_probe_output(
         calibration._run_probe(_probe_args(tmp_path), output)
     assert failure.value.reason.startswith("probe produced no valid result")
     assert failure.value.detail == "probe complete\n"
+
+
+def _redirect_hosts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str | None
+) -> Path:
+    """Point the launcher at an isolated hosts file (None leaves it absent)."""
+    hosts_path = tmp_path / "hosts"
+    if content is not None:
+        hosts_path.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(calibration, "HOSTS_PATH", str(hosts_path))
+    return hosts_path
+
+
+def _fake_hostname_resolution(
+    monkeypatch: pytest.MonkeyPatch, hosts_path: Path, hostname: str = "calib-box"
+) -> None:
+    """Resolve the hostname exactly when the hosts file carries its entry."""
+    monkeypatch.setattr(calibration.socket, "gethostname", lambda: hostname)
+
+    def gethostbyname(name: str) -> str:
+        content = (
+            hosts_path.read_text(encoding="utf-8") if hosts_path.exists() else ""
+        )
+        if f"\t{name}\n" in content:
+            return "127.0.0.1"
+        raise socket.gaierror(socket.EAI_NONAME, f"Name or service not known: {name}")
+
+    monkeypatch.setattr(calibration.socket, "gethostbyname", gethostbyname)
+
+
+def test_ensure_local_hostname_resolves_skips_repair_when_resolvable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hosts_path = _redirect_hosts(monkeypatch, tmp_path, "127.0.0.1\tlocalhost\n")
+    resolved: list[str] = []
+    monkeypatch.setattr(calibration.socket, "gethostname", lambda: "calib-box")
+    monkeypatch.setattr(
+        calibration.socket,
+        "gethostbyname",
+        lambda name: resolved.append(name) or "127.0.0.1",
+    )
+
+    calibration._ensure_local_hostname_resolves()
+
+    assert resolved == ["calib-box"]
+    assert hosts_path.read_text(encoding="utf-8") == "127.0.0.1\tlocalhost\n"
+
+
+def test_ensure_local_hostname_repairs_hosts_without_trailing_newline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hosts_path = _redirect_hosts(monkeypatch, tmp_path, "127.0.0.1\tlocalhost")
+    _fake_hostname_resolution(monkeypatch, hosts_path)
+
+    calibration._ensure_local_hostname_resolves()
+
+    # The new entry starts on its own line and the prior line is intact.
+    assert (
+        hosts_path.read_text(encoding="utf-8")
+        == "127.0.0.1\tlocalhost\n127.0.0.1\tcalib-box\n"
+    )
+
+
+def test_ensure_local_hostname_repairs_hosts_without_extra_blank_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hosts_path = _redirect_hosts(monkeypatch, tmp_path, "127.0.0.1\tlocalhost\n")
+    _fake_hostname_resolution(monkeypatch, hosts_path)
+
+    calibration._ensure_local_hostname_resolves()
+
+    assert (
+        hosts_path.read_text(encoding="utf-8")
+        == "127.0.0.1\tlocalhost\n127.0.0.1\tcalib-box\n"
+    )
+
+
+def test_ensure_local_hostname_fails_cleanly_when_hosts_unwritable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hosts_path = _redirect_hosts(monkeypatch, tmp_path, "127.0.0.1\tlocalhost\n")
+    _fake_hostname_resolution(monkeypatch, hosts_path)
+
+    real_open = builtins.open
+
+    def denying_open(file: object, mode: str = "r", *args: object, **kwargs: object):
+        if Path(str(file)) == hosts_path and "a" in mode:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", denying_open)
+
+    with pytest.raises(calibration.CalibrationFailure) as failure:
+        calibration._ensure_local_hostname_resolves()
+
+    assert "calib-box" in failure.value.reason
+    assert "--add-host=calib-box:127.0.0.1" in failure.value.reason
+    assert failure.value.detail == ""
+    assert hosts_path.read_text(encoding="utf-8") == "127.0.0.1\tlocalhost\n"
 
 
 @pytest.mark.parametrize(
