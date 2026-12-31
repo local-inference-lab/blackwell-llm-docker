@@ -3,7 +3,6 @@ name: Model runtime profile contracts
 on:
   pull_request:
     paths:
-      - .github/workflows/model-runtime-profiles.yml
       - runtime/**
       - tools/jovian_wheel_runtime/prepare_runtime_foundation.py
       - tools/jovian_wheel_runtime/build_runtime_image.py
@@ -11,20 +10,28 @@ on:
       - tools/jovian_wheel_runtime/tests/test_runtime_foundation.py
       - tools/jovian_wheel_runtime/tests/test_runtime_dockerfile.py
       - recipes/glm53/serve-*.sh
+      - .github/workflows/model-runtime-profiles.yml
   push:
     branches: [main]
     paths:
+      - runtime/**
+      - tools/jovian_wheel_runtime/prepare_runtime_foundation.py
+      - tools/jovian_wheel_runtime/build_runtime_image.py
+      - tools/jovian_wheel_runtime/Dockerfile.runtime
+      - tools/jovian_wheel_runtime/tests/test_runtime_foundation.py
+      - tools/jovian_wheel_runtime/tests/test_runtime_dockerfile.py
+      - recipes/glm53/serve-*.sh
       - .github/workflows/model-runtime-profiles.yml
 
 permissions:
   contents: read
 
 jobs:
-  runner-recon:
+  cpu-contracts:
     runs-on: [self-hosted, linux, x64, lil-wheel-builder]
-    timeout-minutes: 10
     steps:
-      - name: Collect runner and host facts
+      - uses: actions/checkout@v4
+      - name: Runner details
         run: |
           set +e
           echo "### DATE"; date -u
@@ -57,3 +64,14 @@ jobs:
             host=${h%:*}; port=${h#*:}; (timeout 3 bash -c "echo > /dev/tcp/$host/$port") >/dev/null 2>&1 && echo "$h open" || echo "$h closed"
           done
           echo "### DONE"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m venv .venv-profile-tests
+          .venv-profile-tests/bin/pip install -r runtime/requirements.txt pytest ruff jinja2
+          .venv-profile-tests/bin/python -m pytest -q runtime/tests
+          .venv-profile-tests/bin/python -m pytest -q tools/jovian_wheel_runtime/tests/test_runtime_foundation.py tools/jovian_wheel_runtime/tests/test_runtime_dockerfile.py
+          .venv-profile-tests/bin/ruff check runtime
+          .venv-profile-tests/bin/ruff format --check runtime
+          bash -n runtime/lil-serve runtime/install.sh
